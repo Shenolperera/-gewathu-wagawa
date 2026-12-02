@@ -1,0 +1,206 @@
+# -*- coding: utf-8 -*-
+"""
+Module A: City Farm Management Software (Final 2026 - Agroaspect CyberMax & Nextion 7")
+
+Hardware Target:
+- Controller: Agroaspect CyberMax (Wiren Board 7 / Debian Linux + MQTT)
+- HMI Display: Nextion NX8048P070-011R-Y (7.0", 800x480, Intelligent Series, UTF-8)
+
+Features:
+- Local web server (Flask) accessible over LAN/Router (port 5000)
+- Wiren Board MQTT integration for real RS-485/1-Wire relays & sensors (safe fallback when offline)
+- Two-way UTF-8 UART communication with Nextion 7" display + Watchdog heartbeat
+- Multitasking background loop (midnight day counter, AUTO tech-card, safety checks)
+- Dual pump protection (low water level OR water level sensor failure) across Web, Nextion & AUTO
+- Automatic nutrient mixing algorithm (valves closed -> pump -> pH -> A -> 30s pause -> B -> WAIT_FEED)
+- Event logging (WEB, DISPLAY, AUTO, ALARM) with CSV/XLSX export + Module D Excel endpoint
+"""
+
+import csv
+import io
+import json
+import os
+import socket
+import threading
+import time
+from datetime import datetime
+from flask import Flask, jsonify, render_template, request, send_file
+
+try:
+    import serial
+    SERIAL_AVAILABLE = True
+except ImportError:
+    SERIAL_AVAILABLE = False
+
+try:
+    import openpyxl
+    OPENPYXL_AVAILABLE = True
+except ImportError:
+    OPENPYXL_AVAILABLE = False
+
+try:
+    import paho.mqtt.client as mqtt
+    MQTT_AVAILABLE = True
+except ImportError:
+    MQTT_AVAILABLE = False
+
+
+app = Flask(__name__)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(BASE_DIR, "system_state.json")
+LOG_FILE = os.path.join(BASE_DIR, "events_log.csv")
+
+# CyberMax Linux USB-TTL port is usually "/dev/ttyUSB0"
+# For Windows local testing, change to e.g. "COM4" or set NEXTION_PORT env variable
+SERIAL_PORT = os.environ.get("NEXTION_PORT", "/dev/ttyUSB0")
+SERIAL_BAUD = 9600
+
+# Wiren Board built-in MQTT broker (localhost on CyberMax)
+MQTT_BROKER = os.environ.get("MQTT_BROKER", "127.0.0.1")
+MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
+
+# Optional public URL for Nextion QR code (e.g. Cloudflare Tunnel URL); defaults to LAN IP
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").strip()
+
+# ---------------------------------------------------------
+# WIREN BOARD / CYBERMAX MQTT TOPIC MAPPING
+# (Update device IDs like wb-mr6c_1 once real RS-485 modules are connected)
+# ---------------------------------------------------------
+MQTT_RELAY_TOPICS = {
+    "main_pump": "/devices/wb-mr6c_1/controls/K1/on",
+    "valve_in": "/devices/wb-mr6c_1/controls/K2/on",
+    "valve_drain": "/devices/wb-mr6c_1/controls/K3/on",
+    "light_tier1": "/devices/wb-mr6c_1/controls/K4/on",
+    "light_tier2": "/devices/wb-mr6c_1/controls/K5/on",
+    "light_tier3": "/devices/wb-mr6c_1/controls/K6/on",
+    "dose_ph_up": "/devices/wb-mr6c_2/controls/K1/on",
+    "dose_ph_down": "/devices/wb-mr6c_2/controls/K2/on",
+    "dose_a": "/devices/wb-mr6c_2/controls/K3/on",
+    "dose_b": "/devices/wb-mr6c_2/controls/K4/on",
+}
+
+MQTT_SENSOR_TOPICS = {
+    "/devices/wb-msw-v4_1/controls/Temperature": ("temp", float),
+    "/devices/wb-msw-v4_1/controls/Humidity": ("hum", float),
+    "/devices/wb-msw-v4_1/controls/CO2": ("co2", float),
+    "/devices/cityfarm_sensors/controls/pH": ("ph", float),
+    "/devices/cityfarm_sensors/controls/EC": ("ec", float),
+    "/devices/wb-w1/controls/water_temp": ("water_temp", float),
+    "/devices/wb-gpio/controls/A1_IN": ("water_level", int),
+    "/devices/wb-gpio/controls/A2_IN": ("level_sensor_ok", lambda v: str(v).lower() in ("1", "true", "on")),
+}
+
+
+# Initial system state
+default_state = {
+    "farm_name": "City Farm No. 1",
+    "farm_number": "FM-01",
+    "developer": "Developer",
+    "controller_model": "Agroaspect CyberMax (WB7)",
+    "hmi_model": "Nextion NX8048P070-011R-Y",
+    "mode": "AUTO",  # AUTO | MANUAL | DRAIN | TEST | MIXING | WAIT_FEED
+    "status_text": "Automatic Mode",
+
+    "day_counter": 1,  # 0..100
+    "last_midnight_date": datetime.now().strftime("%d.%m.%Y"),
+
+    "culture": "Leaf Lettuce",
+    "week": 1,
+
+    "cycle_day_night": "Day (Lighting ON)",
+
+    "nextion_connected": False,
+    "mqtt_connected": False,
+    "last_nextion_ping": time.time(),
+
+    "sensors": {
+        "temp": 22.0,
+        "hum": 65.0,
+        "co2": 800,
+        "ph": 5.8,
+        "ec": 1.4,
+        "water_temp": 20.5,
+        "water_level": 1,  # 0 - Low, 1 - Normal, 2 - Overflow
+        "level_sensor_ok": True
+    },
+
+    "limits": {
+        "temp_min": 18.0, "temp_max": 25.0,
+        "hum_min": 55.0, "hum_max": 75.0,
+        "co2_min": 600, "co2_max": 1200,
+        "ph_min": 5.5, "ph_max": 6.2,
+        "ec_min": 1.2, "ec_max": 1.8,
+        "water_temp_min": 18.0, "water_temp_max": 23.0
+    },
+
+    "mix_params": {
+        "ph_target_min": 5.6,
+        "ph_target_max": 6.0,
+        "dose_a_ml": 15.0,
+        "dose_b_ml": 15.0
+    },
+
+    "relays": {
+        "main_pump": False,
+        "valve_in": False,
+        "valve_drain": False,
+        "light_tier1": False,  # Bottom tier
+        "light_tier2": False,  # Middle tier
+        "light_tier3": False,  # Top tier
+        "dose_ph_up": False,
+        "dose_ph_down": False,
+        "dose_a": False,
+        "dose_b": False
+    },
+
+    "manual_events": {
+        "pump_on": "08:00",
+        "pump_off": "20:00",
+        "light_on": "06:00",
+        "light_off": "22:00"
+    },
+
+    "tech_card": {
+        "Leaf Lettuce": {
+            "1": {
+                "temp": [20, 23], "hum": [60, 75], "co2": [600, 900],
+                "ph": [5.5, 6.0], "ec": [1.0, 1.3], "light_h": 16, "pump_min": 15
+            },
+            "2": {
+                "temp": [19, 23], "hum": [60, 70], "co2": [700, 1000],
+                "ph": [5.6, 6.1], "ec": [1.3, 1.6], "light_h": 16, "pump_min": 20
+            },
+            "3": {
+                "temp": [18, 22], "hum": [55, 70], "co2": [800, 1100],
+                "ph": [5.7, 6.2], "ec": [1.5, 1.8], "light_h": 16, "pump_min": 20
+            },
+            "4": {
+                "temp": [18, 21], "hum": [55, 65], "co2": [800, 1200],
+                "ph": [5.7, 6.2], "ec": [1.6, 1.9], "light_h": 16, "pump_min": 25
+            }
+        }
+    },
+
+    "alarms": []
+}
+
+
+state_lock = threading.Lock()
+ser = None
+mqtt_client = None
+_last_saved_snapshot = ""
+
+
+def get_lan_url() -> str:
+    """Determine the local router URL (or PUBLIC_URL if set) for Nextion QR code."""
+    if PUBLIC_URL:
+        return PUBLIC_URL
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return f"http://{ip}:5000"
+    except Exception:
+        return "http://localhost:5000"

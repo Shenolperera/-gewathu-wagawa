@@ -1,0 +1,14 @@
+[Unit]
+Description=CityFarming 2026 Controller
+After=network.target mosquitto.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/cityfarm
+ExecStart=/usr/bin/python3 /root/cityfarm/app.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

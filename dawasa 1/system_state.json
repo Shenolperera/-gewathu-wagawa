@@ -1,0 +1,106 @@
+{
+"farm_name": "Сити-ферма №1",
+"farm_number": "FM-01",
+"developer": "Участник 2026",
+"controller_model": "Agroaspect CyberMax (WB7)",
+"hmi_model": "Nextion NX8048P070-011R-Y",
+"mode": "AUTO",
+"status_text": "Автоматический режим",
+"day_counter": 1,
+"last_midnight_date": "02.12.2026",
+"culture": "Салат листовой",
+"week": 1,
+"cycle_day_night": "День (Свет ВКЛ)",
+"nextion_connected": false,
+"mqtt_connected": false,
+"last_nextion_ping": 0,
+"sensors": {
+"temp": 21.5,
+"hum": 65.0,
+"co2": 750,
+"ph": 5.8,
+"ec": 1.2,
+"water_temp": 20.5,
+"water_level": 1,
+"level_sensor_ok": true
+},
+"limits": {
+"temp_min": 20.0,
+"temp_max": 23.0,
+"hum_min": 60.0,
+"hum_max": 75.0,
+"co2_min": 600,
+"co2_max": 900,
+"ph_min": 5.5,
+"ph_max": 6.0,
+"ec_min": 1.0,
+"ec_max": 1.3,
+"water_temp_min": 18.0,
+"water_temp_max": 23.0
+},
+"mix_params": {
+"ph_target_min": 5.6,
+"ph_target_max": 6.0,
+"dose_a_ml": 15.0,
+"dose_b_ml": 15.0
+},
+"relays": {
+"main_pump": false,
+"valve_in": false,
+"valve_drain": false,
+"light_tier1": true,
+"light_tier2": true,
+"light_tier3": true,
+"dose_ph_up": false,
+"dose_ph_down": false,
+"dose_a": false,
+"dose_b": false
+},
+"manual_events": {
+"pump_on": "08:00",
+"pump_off": "20:00",
+"light_on": "06:00",
+"light_off": "22:00"
+},
+"tech_card": {
+"Салат листовой": {
+"1": {
+"temp": [20, 23],
+"hum": [60, 75],
+"co2": [600, 900],
+"ph": [5.5, 6.0],
+"ec": [1.0, 1.3],
+"light_h": 16,
+"pump_min": 15
+},
+"2": {
+"temp": [19, 23],
+"hum": [60, 70],
+"co2": [700, 1000],
+"ph": [5.6, 6.1],
+"ec": [1.3, 1.6],
+"light_h": 16,
+"pump_min": 20
+},
+"3": {
+"temp": [18, 22],
+"hum": [55, 70],
+"co2": [800, 1100],
+"ph": [5.7, 6.2],
+"ec": [1.5, 1.8],
+"light_h": 16,
+"pump_min": 20
+},
+"4": {
+"temp": [18, 21],
+"hum": [55, 65],
+"co2": [800, 1200],
+"ph": [5.7, 6.2],
+"ec": [1.6, 1.9],
+"light_h": 16,
+"pump_min": 25
+}
+}
+},
+"alarms": []
+}

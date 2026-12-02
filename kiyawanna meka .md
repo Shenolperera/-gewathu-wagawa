@@ -1,4 +1,5 @@
-# 🌱 City Farming 2026 (Профессионалы) — සම්පූර්ණ A–Z අත්පොත
+#gew3athgu wagawa
+— සම්පූර්ණ A–Z අත්පොත
 ### (Agroaspect CyberMax + Nextion 7" Intelligent Series)
 
 > **මෙම අත්පොත කා සඳහාද?**

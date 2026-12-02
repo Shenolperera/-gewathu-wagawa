@@ -1,0 +1,267 @@
+def handle_nextion_command(cmd: str):
+    """Process commands received from the Nextion touchscreen (Initiator: DISPLAY)."""
+    parts = cmd.split(":")
+    if len(parts) < 3:
+        return
+
+    action = parts[1].upper()
+    val = parts[2]
+
+    if action == "MODE":
+        if val.upper() == "MIXING":
+            threading.Thread(target=auto_mix_worker, args=("DISPLAY",), daemon=True).start()
+        else:
+            set_system_mode(val.upper(), initiator="DISPLAY")
+
+    elif action == "DAY":
+        try:
+            d = max(0, min(100, int(val)))
+            state["day_counter"] = d
+            if state["mode"] == "AUTO":
+                apply_tech_card_by_day()
+            log_event("DAY", "DISPLAY", f"Growing day counter set to: {d}")
+        except ValueError:
+            pass
+
+    elif action in ("WEEK", "CARD"):
+        try:
+            week_token = parts[-1].upper().replace("W", "")
+            w = max(1, min(4, int(week_token)))
+            apply_tech_card_by_week(w)
+            log_event("SETTINGS", "DISPLAY", f"Tech card switched to Week {w}")
+        except ValueError:
+            pass
+
+    elif action == "RELAY" and len(parts) == 4:
+        r_name = parts[2]
+        r_val = parts[3] == "1"
+        if r_name in state["relays"]:
+            ok = set_relay_state(r_name, r_val)
+            if ok:
+                log_event("RELAY", "DISPLAY", f"Relay {r_name} -> {'ON' if r_val else 'OFF'}")
+            else:
+                log_event("ALARM", "DISPLAY", f"Blocked {r_name} ON: water level safety!")
+
+
+def set_system_mode(new_mode: str, initiator="WEB"):
+    """Change the operating mode of the city farm system."""
+    state["mode"] = new_mode
+
+    if new_mode == "AUTO":
+        state["status_text"] = "Automatic Mode"
+        apply_tech_card_by_day()
+    elif new_mode == "MANUAL":
+        state["status_text"] = "Manual Control Mode"
+    elif new_mode == "TEST":
+        state["status_text"] = "Relay Testing Mode"
+    elif new_mode == "DRAIN":
+        state["status_text"] = "Solution Drain Mode"
+        set_relay_state("valve_in", False)
+        set_relay_state("valve_drain", True)
+        set_relay_state("main_pump", True)
+
+    log_event("MODE", initiator, f"Operating mode changed: {new_mode}")
+
+
+# ---------------------------------------------------------
+# REST API FOR THE WEB INTERFACE
+# ---------------------------------------------------------
+
+@app.route("/")
+def index():
+    """Render the main dashboard."""
+    return render_template("index.html")
+
+
+@app.route("/api/state", methods=["GET"])
+def api_state():
+    """Return the current system state."""
+    with state_lock:
+        data = dict(state)
+        data["server_time"] = datetime.now().strftime("%H:%M:%S")
+        data["server_date"] = datetime.now().strftime("%d.%m.%Y")
+        data["lan_url"] = get_lan_url()
+        return jsonify(data)
+
+
+@app.route("/api/mode", methods=["POST"])
+def api_mode():
+    """Change the operating mode."""
+    body = request.json or {}
+    new_mode = body.get("mode", "AUTO").upper()
+
+    if new_mode == "MIXING":
+        threading.Thread(target=auto_mix_worker, args=("WEB",), daemon=True).start()
+        return jsonify({"ok": True})
+
+    with state_lock:
+        set_system_mode(new_mode, initiator="WEB")
+        save_state()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/relay", methods=["POST"])
+def api_relay():
+    """Control an individual relay."""
+    body = request.json or {}
+    name = body.get("name")
+    val = bool(body.get("value"))
+
+    with state_lock:
+        if name in state["relays"]:
+            ok = set_relay_state(name, val)
+            if not ok:
+                return jsonify({
+                    "ok": False,
+                    "error": "Pump blocked by water level protection!"
+                }), 400
+            log_event("RELAY", "WEB", f"Channel {name}: {'ON' if val else 'OFF'}")
+            save_state()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/day", methods=["POST"])
+def api_day():
+    """Update the growing day counter."""
+    body = request.json or {}
+    with state_lock:
+        try:
+            d = max(0, min(100, int(body.get("day", 0))))
+            state["day_counter"] = d
+            if state["mode"] == "AUTO":
+                apply_tech_card_by_day()
+            log_event("DAY", "WEB", f"Day counter changed to {d}")
+            save_state()
+        except ValueError:
+            pass
+    return jsonify({"ok": True})
+
+
+@app.route("/api/mix_params", methods=["POST"])
+def api_mix_params():
+    """Update automatic mixing parameters."""
+    body = request.json or {}
+    with state_lock:
+        state["mix_params"]["ph_target_min"] = float(body.get("ph_min", 5.6))
+        state["mix_params"]["ph_target_max"] = float(body.get("ph_max", 6.0))
+        state["mix_params"]["dose_a_ml"] = float(body.get("dose_a", 15.0))
+        state["mix_params"]["dose_b_ml"] = float(body.get("dose_b", 15.0))
+        log_event(
+            "SETTINGS",
+            "WEB",
+            (
+                f"Automatic mixing settings updated: "
+                f"pH {state['mix_params']['ph_target_min']}-"
+                f"{state['mix_params']['ph_target_max']}, "
+                f"A/B={state['mix_params']['dose_a_ml']} ml"
+            )
+        )
+        save_state()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/limits", methods=["POST"])
+def api_limits():
+    """Update sensor operating limits."""
+    body = request.json or {}
+    with state_lock:
+        for k, v in body.items():
+            if k in state["limits"]:
+                state["limits"][k] = float(v)
+        log_event("SETTINGS", "WEB", "Sensor operating limits updated")
+        save_state()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/simulate", methods=["POST"])
+def api_simulate():
+    """Simulate sensor readings to demonstrate system responses during expert testing."""
+    body = request.json or {}
+    with state_lock:
+        for k, v in body.items():
+            if k in state["sensors"]:
+                state["sensors"][k] = v
+        check_alarms_and_safety()
+        log_event("TEST", "WEB", f"Test sensor values updated: {body}")
+        save_state()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/logs", methods=["GET"])
+def api_logs():
+    """Retrieve event logs with optional initiator filtering."""
+    init_log()
+    initiator_filter = request.args.get("initiator", "").strip()
+    rows = []
+    with open(LOG_FILE, "r", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f, delimiter=";")
+        for r in reader:
+            row_init = r.get("Initiator") or r.get("Инициатор") or ""
+            if not initiator_filter or row_init == initiator_filter:
+                rows.append(r)
+    return jsonify(rows[-100:][::-1])
+
+
+@app.route("/api/export/<fmt>", methods=["GET"])
+def api_export(fmt):
+    """Export the event log as CSV or XLSX."""
+    init_log()
+    if fmt == "xlsx" and OPENPYXL_AVAILABLE:
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Event Log"
+        with open(LOG_FILE, "r", encoding="utf-8-sig") as f:
+            for row in csv.reader(f, delimiter=";"):
+                ws.append(row)
+        buf = io.BytesIO()
+        wb.save(buf)
+        buf.seek(0)
+        return send_file(
+            buf,
+            as_attachment=True,
+            download_name="cityfarm_journal.xlsx",
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+    return send_file(LOG_FILE, as_attachment=True, download_name="cityfarm_journal.csv", mimetype="text/csv")
+
+
+@app.route("/api/economics", methods=["GET"])
+def api_economics():
+    """Serve Module D Excel financial model directly from the web server."""
+    candidates = [
+        os.path.join(BASE_DIR, "..", "dawasa4", "Cityfarming_Module_D_Ekonomika_2026.xlsx"),
+        os.path.join(BASE_DIR, "..", "dawasa 4", "Cityfarming_Module_D_Ekonomika_2026.xlsx"),
+        os.path.join(BASE_DIR, "..", "Economics  D", "Cityfarming_Module_D_Ekonomika_2026.xlsx"),
+        os.path.join(BASE_DIR, "..", "Economics D", "Cityfarming_Module_D_Ekonomika_2026.xlsx"),
+        os.path.join(BASE_DIR, "Cityfarming_Module_D_Ekonomika_2026.xlsx"),
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return send_file(
+                path,
+                as_attachment=True,
+                download_name="Cityfarming_Module_D_Ekonomika_2026.xlsx"
+            )
+    return jsonify({"ok": False, "error": "Module D Excel file not found"}), 404
+
+
+# ---------------------------------------------------------
+# APPLICATION ENTRY POINT
+# ---------------------------------------------------------
+
+if __name__ == "__main__":
+    init_log()
+    init_mqtt()
+
+    # Initialize Nextion 7" serial connection (works on both Linux /dev/ttyUSB0 and Windows COMx)
+    if SERIAL_AVAILABLE:
+        try:
+            ser = serial.Serial(SERIAL_PORT, SERIAL_BAUD, timeout=0.1)
+            print(f"[NEXTION] Connected on {SERIAL_PORT} @ {SERIAL_BAUD} baud")
+        except Exception as e:
+            print(f"[NEXTION] Port {SERIAL_PORT} not connected ({e}) - continuing without HMI.")
+            ser = None
+
+    threading.Thread(target=background_loop, daemon=True).start()
+    print(f"[SERVER] City Farm dashboard starting at {get_lan_url()}")
+    app.run(host="0.0.0.0", port=5000, debug=False)

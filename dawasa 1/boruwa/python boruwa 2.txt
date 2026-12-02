@@ -1,0 +1,114 @@
+def load_state():
+    """Load the saved system state from the JSON file."""
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+                default_state.update(saved)
+        except Exception:
+            pass
+    return default_state
+
+
+def save_state(force: bool = False):
+    """Save current state to disk only when changed (protects CyberMax eMMC flash)."""
+    global _last_saved_snapshot
+    try:
+        snapshot = json.dumps(state, ensure_ascii=False, sort_keys=True)
+        if force or snapshot != _last_saved_snapshot:
+            with open(STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+            _last_saved_snapshot = snapshot
+    except Exception:
+        pass
+
+
+state = load_state()
+
+
+def init_log():
+    """Initialize the event log CSV file with Russian headers matching index.html."""
+    if not os.path.exists(LOG_FILE):
+        with open(LOG_FILE, "w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f, delimiter=";")
+            writer.writerow(["Дата", "Время", "Тип", "Инициатор", "Событие"])
+
+
+def log_event(event_type: str, initiator: str, description: str):
+    """Record an event in the log and save it to disk."""
+    init_log()
+    now = datetime.now()
+    row = [
+        now.strftime("%d.%m.%Y"),
+        now.strftime("%H:%M:%S"),
+        event_type,
+        initiator,
+        description
+    ]
+    with open(LOG_FILE, "a", newline="", encoding="utf-8-sig") as f:
+        csv.writer(f, delimiter=";").writerow(row)
+
+
+# ---------------------------------------------------------
+# MQTT (AGROASPECT CYBERMAX / WIREN BOARD)
+# ---------------------------------------------------------
+
+def publish_relay_mqtt(relay_name: str, is_on: bool):
+    """Publish a relay command to Wiren Board MQTT broker if connected."""
+    if mqtt_client and state.get("mqtt_connected") and relay_name in MQTT_RELAY_TOPICS:
+        try:
+            mqtt_client.publish(MQTT_RELAY_TOPICS[relay_name], "1" if is_on else "0", retain=False)
+        except Exception:
+            pass
+
+
+def init_mqtt():
+    """Connect to the local Wiren Board MQTT broker (safe no-op if unavailable)."""
+    global mqtt_client
+    if not MQTT_AVAILABLE:
+        return
+
+    def on_connect(client, userdata, flags, rc, properties=None):
+        if rc == 0:
+            with state_lock:
+                state["mqtt_connected"] = True
+            for topic in MQTT_SENSOR_TOPICS:
+                client.subscribe(topic)
+            with state_lock:
+                for r_name, r_val in state["relays"].items():
+                    publish_relay_mqtt(r_name, r_val)
+            print(f"[MQTT] Connected to CyberMax broker {MQTT_BROKER}:{MQTT_PORT}")
+
+    def on_disconnect(client, userdata, rc, properties=None, reason_code=None):
+        with state_lock:
+            state["mqtt_connected"] = False
+
+    def on_message(client, userdata, msg):
+        mapping = MQTT_SENSOR_TOPICS.get(msg.topic)
+        if not mapping:
+            return
+        sensor_key, caster = mapping
+        try:
+            raw_val = msg.payload.decode("utf-8", errors="ignore").strip()
+            val = caster(raw_val)
+            with state_lock:
+                state["sensors"][sensor_key] = round(val, 2) if isinstance(val, float) else val
+        except Exception:
+            pass
+
+    try:
+        try:
+            client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="cityfarm_app")
+        except AttributeError:
+            client = mqtt.Client(client_id="cityfarm_app")
+
+        client.on_connect = on_connect
+        client.on_disconnect = on_disconnect
+        client.on_message = on_message
+        client.connect_async(MQTT_BROKER, MQTT_PORT, keepalive=60)
+        client.loop_start()
+        mqtt_client = client
+    except Exception as e:
+        print(f"[MQTT] Broker not available ({e}) - running in standalone mode.")
+        mqtt_client = None
+

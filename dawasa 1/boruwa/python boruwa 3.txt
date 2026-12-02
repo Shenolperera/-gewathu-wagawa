@@ -1,0 +1,261 @@
+# ---------------------------------------------------------
+# NEXTION 7" DISPLAY (UTF-8 UART)
+# ---------------------------------------------------------
+
+def send_nextion(cmd: str):
+    """Send a UTF-8 command to Nextion 7-inch display terminated by 0xFF 0xFF 0xFF."""
+    global ser
+    if ser and ser.is_open:
+        try:
+            ser.write(cmd.encode("utf-8", errors="ignore") + b"\xff\xff\xff")
+        except Exception:
+            state["nextion_connected"] = False
+
+
+def set_relay_state(name: str, val: bool) -> bool:
+    """
+    Centralized relay setter:
+    - Enforces dual pump protection (low water level OR sensor failure).
+    - Updates state and publishes to Wiren Board MQTT.
+    Returns True if applied, False if blocked by safety.
+    """
+    if name not in state["relays"]:
+        return False
+
+    if name == "main_pump" and val:
+        if state["sensors"]["water_level"] == 0 or not state["sensors"]["level_sensor_ok"]:
+            state["relays"]["main_pump"] = False
+            publish_relay_mqtt("main_pump", False)
+            return False
+
+    changed = (state["relays"][name] != val)
+    state["relays"][name] = val
+    if changed:
+        publish_relay_mqtt(name, val)
+    return True
+
+
+def check_alarms_and_safety():
+    """Check sensor abnormalities and enforce dual protection against dry running."""
+    alarms = []
+    s = state["sensors"]
+    lim = state["limits"]
+
+    # Dual pump protection: Low water level OR level sensor failure
+    if s["water_level"] == 0 or not s["level_sensor_ok"]:
+        reason = (
+            "Low nutrient solution level!"
+            if s["water_level"] == 0
+            else "Nutrient solution level sensor failure!"
+        )
+        alarms.append(f"PUMP EMERGENCY: {reason}")
+        if state["relays"]["main_pump"]:
+            set_relay_state("main_pump", False)
+            log_event("ALARM", "AUTO", f"Pump blocked: {reason}")
+    elif s["water_level"] == 2:
+        alarms.append("WARNING: Nutrient solution tank overflow!")
+
+    if not (lim["temp_min"] <= s["temp"] <= lim["temp_max"]):
+        alarms.append(f"Air temperature out of range: {s['temp']} C")
+    if not (lim["hum_min"] <= s["hum"] <= lim["hum_max"]):
+        alarms.append(f"Humidity out of range: {s['hum']} %")
+    if not (lim["co2_min"] <= s["co2"] <= lim["co2_max"]):
+        alarms.append(f"CO2 out of range: {s['co2']} ppm")
+    if not (lim["ph_min"] <= s["ph"] <= lim["ph_max"]):
+        alarms.append(f"pH out of range: {s['ph']}")
+    if not (lim["ec_min"] <= s["ec"] <= lim["ec_max"]):
+        alarms.append(f"EC out of range: {s['ec']} mS/cm")
+
+    state["alarms"] = alarms
+
+
+def apply_tech_card_by_week(week: int):
+    """Apply technical card limits and day/night lighting schedule for a given week (1..4)."""
+    week = min(4, max(1, week))
+    state["week"] = week
+    tech_cards = state.get("tech_card", {})
+    culture_cards = tech_cards.get(state["culture"])
+    if not culture_cards and tech_cards:
+        culture_cards = next(iter(tech_cards.values()))
+    card = culture_cards.get(str(week)) if culture_cards else None
+
+    if card:
+        state["limits"]["temp_min"], state["limits"]["temp_max"] = card["temp"]
+        state["limits"]["hum_min"], state["limits"]["hum_max"] = card["hum"]
+        state["limits"]["co2_min"], state["limits"]["co2_max"] = card["co2"]
+        state["limits"]["ph_min"], state["limits"]["ph_max"] = card["ph"]
+        state["limits"]["ec_min"], state["limits"]["ec_max"] = card["ec"]
+
+        hour = datetime.now().hour
+        is_day = 6 <= hour < (6 + card["light_h"])
+        state["cycle_day_night"] = "Day (Lighting ON)" if is_day else "Night (Lighting OFF)"
+        set_relay_state("light_tier1", is_day)
+        set_relay_state("light_tier2", is_day)
+        set_relay_state("light_tier3", is_day)
+
+
+def apply_tech_card_by_day():
+    """Automatically determine the growing week from day_counter and apply limits."""
+    day = state["day_counter"]
+    week = min(4, max(1, (day - 1) // 7 + 1)) if day > 0 else 1
+    apply_tech_card_by_week(week)
+
+
+def auto_mix_worker(initiator="WEB"):
+    """
+    Automatic nutrient solution mixing algorithm:
+    1. Close all valves.
+    2. Check safety & start main pump.
+    3. Adjust pH into target window.
+    4. Dose component A.
+    5. Mandatory 30-second interval.
+    6. Dose component B equally.
+    7. Switch to WAIT_FEED.
+    """
+    with state_lock:
+        if state["mode"] == "MIXING":
+            return
+        state["mode"] = "MIXING"
+        state["status_text"] = "Nutrient solution mixing in progress..."
+        set_relay_state("valve_in", False)
+        set_relay_state("valve_drain", False)
+        log_event("MIX", initiator, "Automatic mixing cycle started: all valves closed")
+
+    with state_lock:
+        check_alarms_and_safety()
+        if state["sensors"]["water_level"] == 0 or not state["sensors"]["level_sensor_ok"]:
+            state["status_text"] = "Mixing error: insufficient water level"
+            save_state()
+            return
+        set_relay_state("main_pump", True)
+        log_event("MIX", "AUTO", "Main mixing pump activated")
+
+    # Step 1: pH correction
+    p_min = state["mix_params"]["ph_target_min"]
+    p_max = state["mix_params"]["ph_target_max"]
+
+    for _ in range(10):
+        with state_lock:
+            if state["mode"] != "MIXING":
+                return
+            cur_ph = state["sensors"]["ph"]
+            if p_min <= cur_ph <= p_max:
+                break
+            if cur_ph > p_max:
+                set_relay_state("dose_ph_down", True)
+                log_event("MIX", "AUTO", f"pH decreasing correction (Current pH={cur_ph})")
+                if not state.get("mqtt_connected"):
+                    state["sensors"]["ph"] = round(cur_ph - 0.15, 2)
+            else:
+                set_relay_state("dose_ph_up", True)
+                log_event("MIX", "AUTO", f"pH increasing correction (Current pH={cur_ph})")
+                if not state.get("mqtt_connected"):
+                    state["sensors"]["ph"] = round(cur_ph + 0.15, 2)
+
+        time.sleep(1.5)
+        with state_lock:
+            set_relay_state("dose_ph_down", False)
+            set_relay_state("dose_ph_up", False)
+        time.sleep(1.0)
+
+    # Step 2: Add component A
+    dose_ml = min(state["mix_params"]["dose_a_ml"], state["mix_params"]["dose_b_ml"])
+    dose_sec = max(1.0, dose_ml * 0.2)
+
+    with state_lock:
+        if state["mode"] != "MIXING":
+            return
+        set_relay_state("dose_a", True)
+        log_event("MIX", "AUTO", f"Adding component A ({dose_ml} ml)")
+    time.sleep(dose_sec)
+    with state_lock:
+        set_relay_state("dose_a", False)
+
+    # Step 3: Mandatory 30-second pause between A and B
+    with state_lock:
+        if state["mode"] != "MIXING":
+            return
+        state["status_text"] = "Auto-mix: 30s pause before component B"
+        log_event("MIX", "AUTO", "Maintaining 30-second interval between components A and B")
+    time.sleep(30)
+
+    # Step 4: Add component B in equal proportion
+    with state_lock:
+        if state["mode"] != "MIXING":
+            return
+        set_relay_state("dose_b", True)
+        log_event("MIX", "AUTO", f"Adding component B ({dose_ml} ml)")
+    time.sleep(dose_sec)
+    with state_lock:
+        set_relay_state("dose_b", False)
+        if not state.get("mqtt_connected"):
+            state["sensors"]["ec"] = round(state["sensors"]["ec"] + 0.25, 2)
+        state["mode"] = "WAIT_FEED"
+        state["status_text"] = "WAITING FOR NUTRIENT SOLUTION SUPPLY"
+        log_event("MIX", "AUTO", "Solution ready. Switched to waiting-for-supply mode")
+        save_state()
+
+
+def background_loop():
+    """
+    Background thread:
+    - Midnight day counter transition.
+    - AUTO mode execution and dual safety checks.
+    - Two-way UTF-8 communication with Nextion 7" HMI + Watchdog heartbeat.
+    """
+    qr_url = get_lan_url()
+    tick = 0
+
+    while True:
+        with state_lock:
+            # Midnight day transition
+            today_str = datetime.now().strftime("%d.%m.%Y")
+            if today_str != state["last_midnight_date"]:
+                state["last_midnight_date"] = today_str
+                if state["day_counter"] < 100:
+                    state["day_counter"] += 1
+                    log_event("DAY", "AUTO", f"Midnight day transition: Day {state['day_counter']}")
+
+            if state["mode"] == "AUTO":
+                apply_tech_card_by_day()
+
+            check_alarms_and_safety()
+
+            # Sync telemetry & watchdog heartbeat to Nextion 7" display
+            if ser and ser.is_open:
+                state["nextion_connected"] = True
+                now = datetime.now()
+                send_nextion('tm_watchdog.tim=3000')
+                send_nextion(f't_time.txt="{now.strftime("%H:%M %d.%m.%Y")}"')
+                send_nextion(f't_temp.txt="{state["sensors"]["temp"]} C"')
+                send_nextion(f't_hum.txt="{state["sensors"]["hum"]} %"')
+                send_nextion(f't_co2.txt="{state["sensors"]["co2"]} ppm"')
+                send_nextion(f't_ph.txt="pH: {state["sensors"]["ph"]}"')
+                send_nextion(f't_ec.txt="EC: {state["sensors"]["ec"]}"')
+                send_nextion(f't_day.txt="{state["day_counter"]}"')
+                send_nextion(f't_mode.txt="{state["status_text"]}"')
+                send_nextion(f't_cycle.txt="{state["cycle_day_night"]}"')
+
+                alarm_msg = state["alarms"][0].replace('"', "'") if state["alarms"] else ""
+                send_nextion(f't_alarm.txt="{alarm_msg}"')
+
+                # Refresh QR code URL periodically (every ~10s)
+                if tick % 20 == 0:
+                    send_nextion(f'qr0.txt="{qr_url}"')
+
+                # Read incoming commands from Nextion display
+                while ser.in_waiting:
+                    try:
+                        raw = ser.readline().decode("utf-8", errors="ignore").strip()
+                        if raw.startswith("CMD:"):
+                            state["last_nextion_ping"] = time.time()
+                            handle_nextion_command(raw)
+                    except Exception:
+                        break
+            else:
+                state["nextion_connected"] = False
+
+            save_state()
+
+        tick += 1
+        time.sleep(0.5)
